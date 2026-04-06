@@ -1,4 +1,4 @@
-# Final Project: Random Forest Regressor
+Random Forest Regressor
 
 This project implements a high-performance Random Forest regression model to predict a target variable `Y` based on a set of predictors. It is written in R and uses Quarto (`.qmd`) for documentation and execution. 
 
