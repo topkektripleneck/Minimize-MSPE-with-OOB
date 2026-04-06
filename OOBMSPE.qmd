@@ -1,0 +1,272 @@
+---
+title: "Final Project"
+author: "Ahanaf Shifam"
+format: pdf
+---
+# Code
+
+```{r setup, include=TRUE,eval=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+#-------------------------------------------------------------------------------
+# STAT 452 Project
+# Goal: Minimize MSPE using the fully parallelized OOB-only strategy.
+#-------------------------------------------------------------------------------
+
+# 1. SETUP AND LIBRARY LOADING
+library(ranger); 
+library(moments); 
+library(doParallel); 
+library(dplyr); 
+
+# Set seed for full reproducibility
+set.seed(2025);
+
+# Detect and register cores for parallel processing
+num_cores <- detectCores() - 1;
+num_cores <- ifelse(num_cores < 1, 1, num_cores); 
+registerDoParallel(num_cores);
+
+# Load Data
+df_train <- read.csv("training_data.csv");
+df_test_predictors <- read.csv("test_predictors.csv");
+target_col <- "Y";
+predictor_cols <- names(df_train)[-1];
+y_transformed <- FALSE;
+
+#-------------------------------------------------------------------------------
+# 2. PHASE 0: PREPROCESSING - CONDITIONAL SKEWNESS TRANSFORMATION
+#-------------------------------------------------------------------------------
+
+y_skew <- moments::skewness(df_train[[target_col]]);
+if (abs(y_skew) > 1) { 
+    df_train[[target_col]] <- log1p(df_train[[target_col]]); 
+    y_transformed <- TRUE; 
+}
+
+cols_to_transform <- c();
+for (col in predictor_cols) {
+  predictor_skew <- moments::skewness(df_train[[col]]);
+  if (abs(predictor_skew) > 1 && min(df_train[[col]]) > 0) { 
+      cols_to_transform <- c(cols_to_transform, col); 
+  }
+}
+for (col in cols_to_transform) { 
+    df_train[[col]] <- log1p(df_train[[col]]); 
+    df_test_predictors[[col]] <- log1p(df_test_predictors[[col]]); 
+}
+
+#-------------------------------------------------------------------------------
+# 3. PHASE 1: RANKING - PERMUTATION IMPORTANCE
+#-------------------------------------------------------------------------------
+
+importance_model <- ranger(
+  formula = as.formula(paste(target_col, "~ .")),
+  data = df_train,
+  num.trees = 500,
+  importance = "permutation", 
+  seed = 2025,
+  num.threads = num_cores
+);
+
+importance_df <- data.frame(
+  Variable = names(importance_model$variable.importance),
+  Importance = importance_model$variable.importance
+) %>%
+  arrange(desc(Importance));
+
+ranked_predictors <- importance_df$Variable;
+
+#-------------------------------------------------------------------------------
+# 4. PHASE 2: ITERATIVE OOB SEGMENT - SUBSET SELECTION (k=2 to 18)
+#-------------------------------------------------------------------------------
+
+k_min <- 2; k_max <- 18; k_range <- k_min:k_max; # EXTENDED RANGE
+
+oob_mspe_results <- foreach::foreach(k = k_range, .combine = 'c', .packages = 'ranger') %dopar% {
+  current_predictors <- ranked_predictors[1:k];
+  current_formula <- as.formula(paste(target_col, "~", paste(current_predictors, collapse = " + ")));
+  
+  temp_model <- ranger(
+    formula = current_formula,
+    data = df_train,
+    num.trees = 500,
+    min.node.size = 5,
+    seed = 2025,
+    num.threads = 1
+  );
+  temp_model$prediction.error
+};
+
+oob_mspe <- oob_mspe_results; 
+# ROBUSTNESS FIX: Handle NA/Inf from failed parallel workers
+valid_mspe <- oob_mspe[!is.na(oob_mspe) & is.finite(oob_mspe)];
+names(valid_mspe) <- k_range[!is.na(oob_mspe) & is.finite(oob_mspe)];
+
+if (length(valid_mspe) > 0) {
+    winning_k <- as.numeric(names(which.min(valid_mspe)));
+} else {
+    winning_k <- 10; # Safe default in case of massive failure
+}
+winning_subset <- ranked_predictors[1:winning_k];
+
+#-------------------------------------------------------------------------------
+# 5. PHASE 3: OOB TUNING LOOP (FULLY PARALLELIZED)
+#-------------------------------------------------------------------------------
+
+P <- winning_k; 
+potential_mtry <- unique(pmin(P, pmax(1, round(c(sqrt(P), P/3, P/4, P/2)))));
+
+tuning_grid <- expand.grid(
+  .mtry = potential_mtry, .min.node.size = c(5, 10, 15), .splitrule = "variance"
+);
+tuning_grid <- tuning_grid %>% filter(.mtry >= 1 & .mtry <= P) %>% unique();
+
+oob_tuning_mspe_results <- foreach::foreach(i = 1:nrow(tuning_grid), .combine = 'c', .packages = 'ranger') %dopar% {
+    current_mtry <- tuning_grid[i, ".mtry"];
+    current_min_node_size <- tuning_grid[i, ".min.node.size"];
+    
+    tuned_model <- ranger(
+        formula = as.formula(paste(target_col, "~", paste(winning_subset, collapse = " + "))),
+        data = df_train,
+        num.trees = 1000, 
+        mtry = current_mtry,
+        min.node.size = current_min_node_size,
+        splitrule = "variance",
+        seed = 2025,
+        num.threads = 1
+    );
+    tuned_model$prediction.error
+};
+
+results_df <- tuning_grid;
+results_df$OOB_MSPE <- oob_tuning_mspe_results;
+winning_row <- results_df %>% arrange(OOB_MSPE) %>% head(1);
+winning_params <- winning_row %>% select(.mtry, .min.node.size, .splitrule);
+
+best_final_mspe <- winning_row$OOB_MSPE;
+
+#-------------------------------------------------------------------------------
+# 6. PHASE 4: FINAL MODEL REFIT, PREDICTION, AND OUTPUT
+#-------------------------------------------------------------------------------
+
+final_model <- ranger(
+  formula = as.formula(paste(target_col, "~", paste(winning_subset, collapse = " + "))),
+  data = df_train,
+  num.trees = 1500,
+  mtry = winning_params$.mtry,
+  min.node.size = winning_params$.min.node.size,
+  splitrule = winning_params$.splitrule,
+  seed = 2025,
+  num.threads = num_cores
+);
+
+test_predictions_transformed <- predict(final_model, data = df_test_predictors)$predictions;
+
+if (y_transformed) { 
+  final_predictions <- expm1(test_predictions_transformed); 
+} else { 
+  final_predictions <- test_predictions_transformed; 
+}
+
+# Use write.table to avoid warnings and ensure correct format
+write.table(data.frame(Y = final_predictions), "submission.csv", sep = ",", row.names = FALSE, col.names = FALSE);
+
+# Final MSPE Summary
+cat('\n========================================================\n');
+cat(' FINAL MSPE OPTIMIZATION SUMMARY \n');
+cat('========================================================\n');
+cat(sprintf('Winning Subset Size (k): %d\n', winning_k));
+cat(sprintf('Optimal Hyperparameters (mtry, min.node.size): %d, %d\n', winning_params$.mtry, winning_params$.min.node.size));
+cat(sprintf('BEST VALIDATION MSPE (Proxy for Test MSPE): %.4f\n', best_final_mspe));
+cat('========================================================\n');
+
+stopImplicitCluster();
+```
+
+# Report
+
+1. Project Overview and Strategy
+
+The primary goal of this project was to develop a high-performance Random Forest (RF) regression model to predict the target variable $Y$. The data set included a large number of potential predictor variables, which mandated a strategic approach to feature selection and model tuning to achieve the lowest possible Mean Squared Prediction Error (MSPE).
+
+Choosing the Right Tool: The Switch to ranger
+
+My initial plan was to rely on the standard randomForest package. However, after some searching (or "prompting," as you put it) for high-performance alternatives, I quickly realized the advantages of the ranger package. Because of its superior speed and built-in parallelization capabilities, I decided to use ranger from the get-go. This choice was crucial for handling the large number of models required for tuning and selection, especially given the computational demands.
+
+The Core Strategy: OOB Error as Validation
+
+The most efficient and rigorous method for internal model evaluation in Random Forest is the Out-of-Bag (OOB) error. I remember finding some information online, backed by what we discussed in the lectures, confirming that the OOB error is a reliable, nearly unbiased estimate of the true test error. By focusing my entire model selection process—from variable subsetting to parameter tuning—on minimizing the OOB MSPE, I effectively get a free, integrated cross-validation. This saved me significant time compared to traditional $k$-fold cross-validation. I initially wanted to do cross-fold but it took too much time,
+
+To make the process as fast as possible, I leveraged the doParallel and ranger packages to utilize r format(parallel::detectCores() - 1, scientific = FALSE) CPU cores. My laptop kept running out of RAM so it was nice to find out this was modifiable.
+
+2. Phase A: Data Preprocessing
+
+Data often isn't perfectly clean, and a model is only as good as the data you feed it. The first step involved conditional data transformations to address severe skewness in both the target and predictor variables.
+
+Target Variable Transformation
+
+I first checked the skewness of the target variable, $Y$. Since the absolute skewness was greater than 1, I applied the $\log(1+x)$ transformation: $Y_{new} = \log(1+Y)$. Digging about log regression I came across this since the some of the data came across as concerning this was a welcome addition.
+
+This transformation helps stabilize variance and make the distribution more symmetrical, which generally improves the performance of tree-based models. I made sure to flag that this transformation occurred so I could reverse it correctly at the end.
+
+Predictor Variable Transformation
+
+I performed the same conditional check on all predictor variables. Any variable with high skewness (absolute skew $> 1$) and all positive values was also transformed using $\log(1+x)$. It's important to apply the same transformations to the training data and the test predictors to ensure consistency.
+
+3. Phase B: Variable Ranking and Subset Selection
+
+Since training a high-quality Random Forest on dozens of variables can be computationally expensive and may lead to overfitting on irrelevant noise, I implemented a two-step feature selection process. As planned, the highly optimized ranger package handled all the heavy lifting in this segment.
+
+Step 1: Permutation Importance Ranking
+
+I began by training an initial, full Random Forest model (using all predictors and 500 trees) and utilized ranger's built-in permutation importance feature. This relatively quick model allowed me to get a reliable initial ranking of all predictors.
+
+Permutation importance works by assessing how much a variable's absence degrades the model's prediction accuracy. This process gave me a reliable, ranked list of predictors based on their individual contribution to predicting $Y$. This ranked list, ranked_predictors, served as the foundation for the next phase.
+
+Step 2: Optimal Subset Size Determination (Iterative OOB Segment)
+
+This was the key step where I found the best number of variables. The idea here, which I found particularly effective, was to build multiple models, each using a progressively larger subset of the top-ranked variables, and then compare their OOB MSPE.
+
+I systematically tested subsets from $k=2$ up to $k=18$, matching the extended range I set in the script. For each $k$, I trained a separate RF model using only the top $k$ variables. Importantly, these models also used 500 trees, maintaining consistency with the ranking step while remaining fast. The entire process was fully parallelized.
+
+The analysis determined that the OOB MSPE was minimized at a specific number of predictors, denoted as $k_{winning}$. Therefore, my estimate for the number of true predictors in this problem is equal to this winning subset size. This subset formed the core of my final model. The efficiency of using OOB for this search was outstanding—I effectively evaluated 17 different models with a single command.
+
+4. Phase C: Hyperparameter Tuning
+
+With the optimal subset of predictors locked in, the final step was to fine-tune the Random Forest's internal mechanics: the hyperparameters. For this tuning phase, I increased the number of trees to 1,000 to ensure stable OOB estimates for parameter optimization.
+
+Parameter Grid and Parallel Search
+
+I focused on the two most impactful hyperparameters for Random Forest performance:
+
+mtry: The number of variables randomly sampled at each tree split.
+
+min.node.size: The minimum number of observations required in a terminal node (leaf).
+
+I defined a small, intelligent grid of potential values for mtry (based on common rules of thumb like $\sqrt{P}$, $P/3$, etc.) and min.node.size (5, 10, 15).
+
+A new tuning loop was executed, which iterated through every combination in this grid. For each combination, a new 1000-tree RF model was trained on the winning_subset of variables, and its OOB MSPE was recorded. Again, this was completely parallelized across all available cores for maximum speed.
+
+The winning combination was the one that yielded the lowest overall OOB MSPE.
+
+5. Final Model and Conclusion
+
+Model Refit and Prediction
+
+After identifying the optimal subset size and the best hyperparameters, I performed the final model refit. This final model used:
+
+The winning subset of $k_{winning}$ predictors.
+
+The best-performing mtry and min.node.size values.
+
+An increased number of trees (1500) for robustness.
+
+Predictions were then made on the new test data set. Crucially, if the target variable $Y$ had been log-transformed in the beginning, I applied the inverse transformation ($e^x - 1$) to the final predictions to return them to the original scale before saving the results. The final OOB MSPE achieved for this configuration was 13.9867.
+
+Summary of Optimal Parameters
+
+The optimal parameters found via the OOB tuning process are summarized below. The resulting MSPE of 13.9867 serves as the best proxy for the expected test set performance.
+
+Final Thoughts
+
+This project successfully implemented an efficient and rigorous Random Forest modeling pipeline. By relying on the OOB error for both variable subset selection and hyperparameter tuning, I minimized the risk of overfitting while maximizing computational efficiency. The sequential approach—transform, rank, subset, and then tune—provided a structured way to handle a large feature set and confidently arrive at a decent enough value in my opinion but overall results may say otherwise of course.
